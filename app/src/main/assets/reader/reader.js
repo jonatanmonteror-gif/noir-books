@@ -60,6 +60,9 @@
     c.push('pre{white-space:pre-wrap!important;}');
     c.push('a{color:inherit!important;text-decoration-thickness:1px;text-underline-offset:2px;}');
     c.push('::selection{background:' + (s.dark ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.18)') + ';}');
+    // Páginas: la selección es nuestra (pulsación larga + tiradores), así no da saltos entre columnas
+    if (!s.scroll) c.push('html,body{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;}');
+    c.push('::highlight(nb-sel){background-color:' + (s.dark ? 'rgba(120,170,255,0.38)' : 'rgba(40,110,255,0.24)') + ';color:inherit;}');
     if (s.font && !pub) {
       c.push('body,body *:not(code):not(pre):not(kbd):not(samp):not(tt){font-family:' + s.font + '!important;}');
     }
@@ -213,6 +216,7 @@
   }
 
   function show(p, notify) {
+    csReset();
     page = Math.max(0, Math.min(count - 1, p));
     setOffset(page * step());
     if (notify !== false) { A.onPage(page, count, anchorNow()); reportPrinted(); }
@@ -464,6 +468,142 @@
     }, 250);
   });
 
+  // ---- Selección propia (modo páginas) ----
+  // Pulsación larga sobre una palabra = empieza a subrayar; sin soltar, arrastrar amplía palabra a palabra.
+  // Al soltar salen dos tiradores para ajustar el principio y el final. Todo queda dentro de la página
+  // que se ve, así que no hay saltos de columna como con la selección del sistema.
+  var cs = null;            // { s:{node,off}, e:{node,off}, a:{node,off}, b:{node,off} } a/b = palabra inicial
+  var csMode = null;        // 'press' (aún arrastrando tras la pulsación larga) | 'start' | 'end' (tirador) | null
+  var csTimer = null, csSuppressClick = false, csHandles = null;
+  function isWordChar(ch) { return /[\p{L}\p{N}'’\-]/u.test(ch); }
+  function clampPt(x, y) {
+    var m = (S && S.margin) || 20, mt = (S && S.mtop) || 22, mb = (S && S.mbottom) || 14;
+    return { x: Math.max(m + 1, Math.min(vw() - m - 1, x)), y: Math.max(mt + 2, Math.min(vh() - mb - 2, y)) };
+  }
+  function wordAt(x, y) {
+    var p = clampPt(x, y);
+    var c = caretAt(p.x, p.y);
+    if (!c || !c.node || c.node.nodeType !== 3) return null;
+    var t = c.node.data, i = Math.min(c.offset, t.length);
+    var a = i, b = i;
+    if (a > 0 && !isWordChar(t.charAt(a)) && isWordChar(t.charAt(a - 1))) a--;
+    while (a > 0 && isWordChar(t.charAt(a - 1))) a--;
+    while (b < t.length && isWordChar(t.charAt(b))) b++;
+    if (b === a) { if (b < t.length) b++; else if (a > 0) a--; }
+    return { s: { node: c.node, off: a }, e: { node: c.node, off: b } };
+  }
+  function cmp(p, q) {
+    var r = document.createRange();
+    try { r.setStart(p.node, p.off); return -r.comparePoint(q.node, q.off); } catch (e) { return 0; }
+  }
+  function csRange() {
+    if (!cs) return null;
+    var r = document.createRange();
+    try { r.setStart(cs.s.node, cs.s.off); r.setEnd(cs.e.node, cs.e.off); } catch (e) { return null; }
+    return r;
+  }
+  function csPaint() {
+    var r = csRange();
+    try { if (r && !r.collapsed) CSS.highlights.set('nb-sel', new Highlight(r)); else CSS.highlights.delete('nb-sel'); } catch (e) {}
+    csPlaceHandles();
+  }
+  function csHandle(which) {
+    var h = document.createElement('div');
+    h.className = '__nb_h';
+    h.setAttribute('data-w', which);
+    h.style.cssText = 'position:fixed;width:34px;height:34px;margin-left:-17px;z-index:2147483647;touch-action:none;';
+    var dot = document.createElement('div');
+    var col = (S && S.dark) ? '#8fb4ff' : '#2a6df4';
+    dot.style.cssText = 'position:absolute;left:10px;top:12px;width:14px;height:14px;border-radius:50%;background:' + col + ';';
+    var bar = document.createElement('div');
+    bar.style.cssText = 'position:absolute;left:16px;top:0;width:2px;height:14px;background:' + col + ';';
+    h.appendChild(bar); h.appendChild(dot);
+    h.addEventListener('touchstart', function (e) { e.preventDefault(); e.stopPropagation(); csMode = which; }, { passive: false });
+    document.documentElement.appendChild(h);
+    return h;
+  }
+  function csPlaceHandles() {
+    var r = csRange();
+    if (!r || r.collapsed || csMode === 'press') { csRemoveHandles(); return; }
+    var rects = r.getClientRects();
+    if (!rects.length) return;
+    var f = rects[0], l = rects[rects.length - 1];
+    if (!csHandles) csHandles = { start: csHandle('start'), end: csHandle('end') };
+    csHandles.start.style.left = f.left + 'px'; csHandles.start.style.top = (f.bottom) + 'px';
+    csHandles.end.style.left = l.right + 'px'; csHandles.end.style.top = (l.bottom) + 'px';
+  }
+  function csRemoveHandles() {
+    if (csHandles) { csHandles.start.remove(); csHandles.end.remove(); csHandles = null; }
+  }
+  function csClear(notify) {
+    cs = null; csMode = null; clearTimeout(csTimer);
+    try { CSS.highlights.delete('nb-sel'); } catch (e) {}
+    csRemoveHandles();
+    if (notify && lastSel) { lastSel = ''; A.onSelection(''); }
+  }
+  function csReport() {
+    var r = csRange();
+    if (!r || r.collapsed || !String(r).trim()) { csClear(true); return; }
+    var data = fromRange(r);
+    if (!data) return;
+    var rect = r.getBoundingClientRect();
+    var payload = JSON.stringify({
+      range: data, text: String(r).replace(/\s+/g, ' ').trim().substring(0, 4000),
+      sentence: sentenceAround(r), fraction: count > 0 ? pageOfRange(r) / count : 0,
+      top: rect.top / vh(), bottom: rect.bottom / vh()
+    });
+    lastSel = payload; A.onSelection(payload);
+  }
+  // Mueve un extremo a la palabra bajo el dedo (un poco por encima, para que el dedo no tape)
+  function csMoveTo(x, y, which) {
+    var w = wordAt(x, y - 22);
+    if (!w || !cs) return;
+    if (which === 'press') {
+      // Desde la palabra inicial hasta la palabra actual, en el sentido que sea
+      if (cmp(w.s, cs.a) < 0) { cs.s = w.s; cs.e = cs.b; } else { cs.s = cs.a; cs.e = w.e; }
+    } else if (which === 'start') {
+      if (cmp(w.s, cs.e) < 0) cs.s = w.s;
+    } else if (which === 'end') {
+      if (cmp(w.e, cs.s) > 0) cs.e = w.e;
+    }
+    csPaint();
+  }
+  document.addEventListener('touchstart', function (e) {
+    if (!S || S.scroll || e.touches.length > 1) { clearTimeout(csTimer); return; }
+    if (csMode === 'start' || csMode === 'end') return; // arrastrando un tirador
+    var t = e.touches[0], x = t.clientX, y = t.clientY;
+    if (S.edge && x > vw() * 0.9) return;
+    clearTimeout(csTimer);
+    csTimer = setTimeout(function () {
+      var w = wordAt(x, y);
+      if (!w) return;
+      cs = { s: w.s, e: w.e, a: w.s, b: w.e };
+      csMode = 'press';
+      csSuppressClick = true;
+      lastSel = 'pending';
+      csPaint();
+      try { if (navigator.vibrate) navigator.vibrate(12); } catch (er) {}
+    }, 420);
+  }, { passive: true });
+  document.addEventListener('touchmove', function (e) {
+    if (csMode) {
+      e.preventDefault();
+      var t = e.touches[0];
+      csMoveTo(t.clientX, csMode === 'press' ? t.clientY + 22 : t.clientY, csMode);
+      return;
+    }
+    // Si el dedo se mueve antes de la pulsación larga, es un deslizamiento: no se selecciona
+    var t2 = e.touches[0];
+    if (Math.abs(t2.clientX - sx) > 10 || Math.abs(t2.clientY - sy) > 10) clearTimeout(csTimer);
+  }, { passive: false });
+  document.addEventListener('touchend', function () {
+    clearTimeout(csTimer);
+    if (csMode) { csMode = null; csPaint(); csReport(); }
+  }, { passive: true });
+  document.addEventListener('touchcancel', function () { clearTimeout(csTimer); if (csMode) { csMode = null; csPaint(); csReport(); } }, { passive: true });
+  // Al pasar de página o reajustar, la selección propia se quita
+  function csReset() { if (cs) csClear(true); }
+
   // ---- Gestos: deslizar para pasar página, tocar para que la app decida ----
   var sx = 0, sy = 0, st = 0, multi = false;
   // Borde derecho: deslizar arriba o abajo cambia el tamaño de letra
@@ -494,6 +634,7 @@
     if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.4 && Date.now() - st < 900) {
       var sel = window.getSelection && window.getSelection();
       if (sel && String(sel).length > 0) return;
+      if (cs) return;
       if (dx < 0) api.next(); else api.prev();
     }
   }, { passive: true });
@@ -516,6 +657,8 @@
       }
       return;
     }
+    if (csSuppressClick) { csSuppressClick = false; e.preventDefault(); return; }
+    if (cs) { e.preventDefault(); csClear(true); return; }
     var sel = window.getSelection && window.getSelection();
     if (sel && String(sel).length > 0) { sel.removeAllRanges(); return; }
     var h = highlightAt(e.clientX, e.clientY);
@@ -585,7 +728,7 @@
       highlights = (typeof json === 'string' ? JSON.parse(json) : json) || [];
       paintHighlights();
     },
-    clearSelection: function () { var s = window.getSelection(); if (s) s.removeAllRanges(); lastSel = ''; },
+    clearSelection: function () { var s = window.getSelection(); if (s) s.removeAllRanges(); csClear(false); lastSel = ''; },
     ttsSentences: function (fromHere) { try { return JSON.stringify(ttsSentences(!!fromHere)); } catch (e) { return '[]'; } },
     ttsMark: function (json) {
       try {

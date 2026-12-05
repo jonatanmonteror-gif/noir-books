@@ -5,6 +5,10 @@ object Changelog {
     data class Entry(val version: String, val date: String, val items: List<String>)
 
     val entries = listOf(
+        Entry("1.0.103", "5 dic 2026", listOf(
+            "Subrayado nuevo, sin saltos: mantén pulsada una palabra y, sin soltar, arrastra para ampliar palabra a palabra. Al soltar salen dos tiradores para ajustar el principio y el final",
+            "La selección se queda siempre dentro de la página que ves",
+        )),
         Entry("1.0.102", "23 nov 2026", listOf(
             "Portadas: solo se ponen si el catálogo confirma que es el mismo libro (título y autor). Mejor sin portada que con la de otro",
             "Ficha de una recomendación: «¡Lo quiero!» va justo debajo del título, siempre a la vista",
